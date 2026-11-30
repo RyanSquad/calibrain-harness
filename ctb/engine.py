@@ -24,7 +24,8 @@ from .evaluation import validation
 from .config import Settings, bybit_env_names, save_env
 from .db import DB
 from .evaluation.labeler import Labeler
-from .features import build_state, mirror_state
+from .features import TF_LABEL, build_state, mirror_state
+from . import readings as rd
 from .kairos import news as news_profile
 from .kairos.client import KairosError, RateBudget, SystemOneClient
 from .kairos.parse import validate
@@ -65,6 +66,7 @@ class Engine:
         self.drift_state: dict[str, Any] = {}
         self.members: dict[str, SystemOneClient] = {}
         self.member_budgets: dict[str, RateBudget] = {}
+        self.backfills: dict[str, dict[str, Any]] = {}
 
     # ------------------------------------------------------------------ pub/sub
     def emit(self, kind: str, data: dict[str, Any]) -> None:
@@ -87,7 +89,10 @@ class Engine:
         self.context.on_news.append(self.on_news)
         # the hourly budget must survive restarts, so seed it from what was actually sent
         hour_ago = time.time() - 3600
-        for r in self.db.query("SELECT ts FROM decisions WHERE ts > ? ORDER BY ts", (hour_ago,)):
+        # backfilled readings carry the past bar's close as ts; the request time is in decision_json.asked_ts
+        for r in self.db.query("SELECT ts FROM decisions WHERE ts > ? AND (probe IS NULL OR probe != 'backfill' OR decision_json IS NULL) "
+                               "UNION ALL SELECT json_extract(decision_json, '$.asked_ts') ts FROM decisions "
+                               "WHERE probe='backfill' AND json_extract(decision_json, '$.asked_ts') > ? ORDER BY ts", (hour_ago, hour_ago)):
             self.budget.calls.append(r["ts"])
         for r in self.db.query("SELECT ts FROM news WHERE ts > ? ORDER BY ts", (hour_ago,)):
             self.news_budget.calls.append(r["ts"])
@@ -389,6 +394,7 @@ class Engine:
             meta["validated"] = self.validated.get(symbol) or {"ok": False, "why": "no validation for this symbol yet"}
             meta["drift"] = self.drift_state
             questions = build_questions(meta["sl_bp"], meta["tp_bp"], meta["horizon_min"])
+            self._add_scenarios(symbol, state, questions, meta)
 
             mirror_task = None
             if self.s.symmetrize and self.budget.try_take():
@@ -414,10 +420,14 @@ class Engine:
                 used = symmetrize(row["parsed_json"], mirror_parsed)
                 decision = decide(used, meta, self.s, has_position=pos is not None, weights=weights, members=members)
                 dj = {**decision.as_dict(), "cost_bp": meta["cost_bp"], "meta": meta, "parsed_used": used,
-                      "symmetrized": mirror_parsed is not None, "members": members}
+                      "symmetrized": mirror_parsed is not None, "members": members,
+                      "nets": self._nets(row["parsed_json"], mirror_parsed, members)}
                 self.db.update("decisions", row["id"], {"decision_json": dj, "action": decision.action})
                 row.update(decision_json=dj, action=decision.action)
                 self.emit("decision", self._decision_view(row))
+                r = rd.reading(row)
+                if r:
+                    self.emit("reading", {"symbol": symbol, "tf": self.s.decision_tf, "reading": r})
                 if decision.action in ("long", "short") and self.executor:
                     ev = decision.ev_long_r if decision.action == "long" else decision.ev_short_r
                     res = await self.executor.open(symbol=symbol, side=decision.action, sl_bp=meta["sl_bp"], tp_bp=meta["tp_bp"],
@@ -434,6 +444,122 @@ class Engine:
         finally:
             self.inflight.discard(symbol)
 
+    # ------------------------------------------------------------------ model readings (CaliTerrain / CaliCells / CaliAshi)
+    def _scenarios_on(self, client: SystemOneClient | None = None) -> bool:
+        spec = (client or self.kairos).spec
+        return self.s.scenario_levels >= 3 and spec.max_questions is None
+
+    def _add_scenarios(self, symbol: str, state: dict, questions: dict, meta: dict) -> None:
+        """Hypothetical next-bar closes, asked in the same request (no extra request; a few hundred tokens each)."""
+        if not self._scenarios_on():
+            return
+        tf_label = TF_LABEL.get(self.s.decision_tf, self.s.decision_tf)
+        out = rd.scenario_block(self.store[symbol].closed_bars(self.s.decision_tf), meta["price"], tf_label, self.s.scenario_levels)
+        if not out:
+            return
+        block, grid = out
+        state["price_scenarios"] = block
+        questions.update(rd.scenario_questions(grid, tf_label, meta["horizon_min"]))
+        meta["scenarios"] = grid
+        meta["qset"] = f"{QUESTION_SET_VERSION}+scn{len(grid)}"
+
+    @staticmethod
+    def _nets(real: dict | None, mirror: dict | None, members: dict[str, dict]) -> dict[str, float]:
+        """The separate up-reads behind one reading: the real market, the mirrored one (flipped back), each member."""
+        out: dict[str, float] = {}
+        if real and "direction" in real:
+            out["real"] = round(real["direction"]["p"], 4)
+        if mirror and "direction" in mirror:
+            out["mirror"] = round(1 - mirror["direction"]["p"], 4)
+        for name, p in (members or {}).items():
+            if p and "direction" in p:
+                out[name] = round(p["direction"]["p"], 4)
+        return out
+
+    def readings(self, symbol: str, limit: int = 300) -> dict[str, Any]:
+        rows = self.db.query(
+            "SELECT id, ts, symbol, bar_time, probe, price, sl_bp, horizon_min, parsed_json, decision_json, label_json FROM decisions "
+            "WHERE symbol=? AND decision_tf=? AND model_provider=? AND error_kind IS NULL AND (probe IS NULL OR probe='backfill') "
+            "AND bar_time IS NOT NULL ORDER BY bar_time DESC, id DESC LIMIT ?",
+            (symbol, self.s.decision_tf, self.s.model_provider, limit * 2))
+        by_bar: dict[int, dict[str, Any]] = {}
+        for row in rows:  # one reading per bar; a live reading beats a backfilled one
+            r = rd.reading(row)
+            if not r:
+                continue
+            cur = by_bar.get(r["t"])
+            if cur is None or (cur["backfill"] and not r["backfill"]):
+                by_bar[r["t"]] = r
+        series = sorted(by_bar.values(), key=lambda x: x["t"])[-limit:]
+        bf = self.backfills.get(symbol)
+        return {"symbol": symbol, "tf": self.s.decision_tf, "model": self.s.model_provider, "readings": series,
+                "summary": rd.summary(series), "markers": rd.markers(series), "scenarios": self._scenarios_on(),
+                "scenario_levels": self.s.scenario_levels,
+                "backfill": {k: v for k, v in bf.items() if k != "task"} if bf else None}
+
+    def start_backfill(self, symbol: str, bars: int | None = None) -> dict[str, Any]:
+        if symbol not in self.store.state:
+            return {"ok": False, "error": f"{symbol} is not in the watched symbols"}
+        if not self.kairos.configured:
+            return {"ok": False, "error": f"{self.kairos.spec.label} key is not set"}
+        cur = self.backfills.get(symbol)
+        if cur and cur.get("running"):
+            return {"ok": True, "already": True, **{k: v for k, v in cur.items() if k != "task"}}
+        n = max(1, min(int(bars or self.s.readings_backfill_max_bars), self.s.readings_backfill_max_bars))
+        st = {"running": True, "done": 0, "total": 0, "skipped": 0, "error": None, "waiting": False}
+        self.backfills[symbol] = st
+        st["task"] = asyncio.create_task(self._backfill(symbol, n, st))
+        return {"ok": True, **{k: v for k, v in st.items() if k != "task"}}
+
+    async def _backfill(self, symbol: str, n: int, st: dict[str, Any]) -> None:
+        """Ask the model about past bars that have no reading, oldest first, one request at a time.
+        Only spends the hourly budget below readings_backfill_budget_share, so live decisions keep their room."""
+        try:
+            dec = self.store[symbol].closed_bars(self.s.decision_tf)
+            have = {r["bar_time"] for r in self.db.query(
+                "SELECT bar_time FROM decisions WHERE symbol=? AND decision_tf=? AND model_provider=? AND error_kind IS NULL "
+                "AND (probe IS NULL OR probe='backfill')", (symbol, self.s.decision_tf, self.s.model_provider))}
+            todo = [i for i in range(max(250, len(dec) - 1 - n), len(dec) - 1) if dec[i].t not in have]
+            st["total"] = len(todo)
+            cap = int(self.budget.per_hour * self.s.readings_backfill_budget_share)
+            for i in todo:
+                while self.budget.used() >= cap:
+                    st["waiting"] = True
+                    await asyncio.sleep(30)
+                st["waiting"] = False
+                if not self.budget.try_take():
+                    await asyncio.sleep(30)
+                    continue
+                built = rd.historical_state(self.store[symbol], self.s, i)
+                if not built:
+                    st["skipped"] += 1
+                    continue
+                state, meta, questions = built
+                if self._scenarios_on():
+                    tf_label = TF_LABEL.get(self.s.decision_tf, self.s.decision_tf)
+                    out = rd.scenario_block(dec[: i + 1], meta["price"], tf_label, self.s.scenario_levels)
+                    if out:
+                        state["price_scenarios"], meta["scenarios"] = out
+                        questions.update(rd.scenario_questions(out[1], tf_label, meta["horizon_min"]))
+                        meta["qset"] = f"{QUESTION_SET_VERSION}+scn{len(out[1])}"
+                row = await self._ask(symbol, state, questions, meta, probe="backfill")
+                if row.get("parsed_json"):
+                    dj = {**rd.backfill_decision_json(row["parsed_json"], meta, self.calibrator.weights), "asked_ts": row["ts"]}
+                    self.db.update("decisions", row["id"], {"decision_json": dj, "ts": meta["close_ts"]})
+                    row.update(decision_json=dj, ts=meta["close_ts"])
+                    r = rd.reading(row)
+                    if r:
+                        self.emit("reading", {"symbol": symbol, "tf": self.s.decision_tf, "reading": r})
+                st["done"] += 1
+                self.emit("readings_backfill", {"symbol": symbol, **{k: v for k, v in st.items() if k != "task"}})
+                await asyncio.sleep(self.s.readings_backfill_min_gap_s)
+        except Exception as exc:  # noqa: BLE001
+            st["error"] = repr(exc)[:300]
+            log.warning("readings backfill %s: %s", symbol, exc)
+        finally:
+            st["running"] = False
+            self.emit("readings_backfill", {"symbol": symbol, **{k: v for k, v in st.items() if k != "task"}})
+
     async def _ask_raw(self, state: dict, questions: dict, client: SystemOneClient | None = None) -> dict[str, Any]:
         """One request whose answer is used inside a decision (mirror leg, ensemble member)."""
         client = client or self.kairos
@@ -447,7 +573,7 @@ class Engine:
 
     async def _store_probe(self, symbol: str, state: dict, questions: dict, meta: dict, out: dict[str, Any], *, probe: str, probe_of: int) -> None:
         row: dict[str, Any] = {
-            "ts": time.time(), "symbol": symbol, "bar_time": meta.get("bar_time"), "qset_version": QUESTION_SET_VERSION,
+            "ts": time.time(), "symbol": symbol, "bar_time": meta.get("bar_time"), "qset_version": meta.get("qset", QUESTION_SET_VERSION),
             "probe": probe, "probe_of": probe_of, "decision_tf": self.s.decision_tf, "run_id": self.run["id"],
             "model_provider": self.s.model_provider, "state_json": state, "questions_json": questions, "price": meta["price"],
             "sl_bp": meta["sl_bp"], "tp_bp": meta["tp_bp"], "horizon_min": meta["horizon_min"],
@@ -464,7 +590,7 @@ class Engine:
 
     async def _ask(self, symbol: str, state: dict, questions: dict, meta: dict, *, probe: str | None, probe_of: int | None = None) -> dict[str, Any]:
         row: dict[str, Any] = {
-            "ts": time.time(), "symbol": symbol, "bar_time": meta.get("bar_time"), "qset_version": QUESTION_SET_VERSION,
+            "ts": time.time(), "symbol": symbol, "bar_time": meta.get("bar_time"), "qset_version": meta.get("qset", QUESTION_SET_VERSION),
             "probe": probe, "probe_of": probe_of, "decision_tf": self.s.decision_tf, "run_id": self.run["id"],
             "model_provider": self.s.model_provider,
             "state_json": state, "questions_json": questions, "price": meta["price"],
