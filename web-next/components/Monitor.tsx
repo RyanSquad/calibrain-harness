@@ -5,6 +5,7 @@ import { loadOverview, selectSymbol, selectTf } from "@/lib/data";
 import { setState, useModelLabel, useStore, venueOf } from "@/lib/store";
 import { age, cssVar, dt, fx, hhmm, hhmmss, isNum, px, sg, short, TFL, ud, usd } from "@/lib/format";
 import { IndicatorsMenu, PerfChart, PerfLegend, PriceChart } from "./Charts";
+import { ChartTypeSwitch } from "./CaliTerrain";
 import { ask, setPosCap, useNow } from "./TopBar";
 import { baseOf, CoinLogo, ExpandBtn, ModelLogo, Ph, PhIcon, Seg, Sym } from "./ui";
 import { COIN_LOGOS } from "@/lib/coins";
@@ -152,6 +153,7 @@ function ChartHeader() {
       <span className="seg" role="group" aria-label="Chart timeframe">
         {Object.entries(TFL).map(([k, l]) => <button key={k} type="button" className={k === tf ? "on" : ""} aria-pressed={k === tf} onClick={() => selectTf(k)}>{l.toLowerCase()}</button>)}
       </span>
+      <ChartTypeSwitch />
       <IndicatorsMenu />
       <span className="ph-r">
         {tn && <span data-tip="Order venue last price vs mainnet last. Entries and brackets use the venue book.">{venueName} {px(tn)} <span className={div !== null && Math.abs(div) > maxDiv ? "dn" : ""}>{sg(div, 1)} bp</span></span>}
