@@ -253,6 +253,22 @@ def make_app(engine: Engine) -> web.Application:
                             "report": {g: engine.calibrator.report.get(g) for g in ("bracket", "return_distribution", "direction", "big_move")}}
         return j(v)
 
+    @routes.get("/api/readings")
+    async def readings(req: web.Request) -> web.Response:
+        """Model readings for one symbol on the decision timeframe: CaliTerrain / CaliCells / CaliAshi data."""
+        sym = (req.query.get("symbol") or "").upper()
+        if not sym:
+            return j({"error": "symbol is required"}, 400)
+        limit = max(10, min(int(req.query.get("limit") or 300), 1000))
+        return j(await asyncio.to_thread(engine.readings, sym, limit))
+
+    @routes.post("/api/readings/backfill")
+    async def readings_backfill(req: web.Request) -> web.Response:
+        body = await req.json()
+        sym = str(body.get("symbol") or "").upper()
+        res = engine.start_backfill(sym, body.get("bars"))
+        return j(res, 200 if res.get("ok") else 400)
+
     @routes.get("/api/strategy")
     async def strategy_get(_: web.Request) -> web.Response:
         return j({"strategy": s.strategy_view(), "choices": s.STRATEGY_CHOICES, "costs": engine.costs.outcome_costs()})
