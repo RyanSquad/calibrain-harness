@@ -454,6 +454,7 @@ _NEGATE = {
     "funding_avg_last_3_pct", "mark_minus_index_bp", "accounts_long_share_change_1h",
     "imbalance_within_25bp", "btc_return_1h_pct", "btc_return_4h_pct", "SPX_fut_change_8h_pct",
     "intensity_imbalance_5s", "intensity_imbalance_30s", "microprice_vs_mid_bp",
+    "close_vs_last_price_pct",
 }
 _HUNDRED_MINUS = {"rsi14", "fear_greed_index_0_100", "fear_greed_week_ago"}
 _ONE_MINUS = {"bollinger_position_0_to_1", "range_position_50_bars_0_to_1", "range_position_24h_0_to_1", "taker_buy_share", "accounts_long_share",
