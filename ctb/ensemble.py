@@ -54,6 +54,9 @@ def symmetrize(real: dict[str, Any], mirror: dict[str, Any] | None) -> dict[str,
         out["return_distribution"] = {**real["return_distribution"], "probs": p, "choice": _choice(p)}
     if "direction" in real and "direction" in mirror:
         out["direction"] = {**real["direction"], "p": round((real["direction"]["p"] + 1 - mirror["direction"]["p"]) / 2, 4)}
+    for q in real:  # hypothetical-close scenarios (readings): directional, like `direction`
+        if q.startswith("scn_") and q in mirror:
+            out[q] = {**real[q], "p": round((real[q]["p"] + 1 - mirror[q]["p"]) / 2, 4)}
     for q in ("big_move", "mean_reversion"):
         if q in real and q in mirror:
             out[q] = {**real[q], "p": round((real[q]["p"] + mirror[q]["p"]) / 2, 4)}
