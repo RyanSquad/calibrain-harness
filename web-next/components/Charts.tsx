@@ -12,6 +12,9 @@ import {
   bollinger, ema, INDICATORS, macd, rsi, setIndicator, sma, useIndicators, vwap, type Candle, type IndicatorId, type Pt,
 } from "@/lib/indicators";
 import { Switch } from "./ui";
+import { caliCells, caliAshi, useReadings, type Reading } from "@/lib/readings";
+import { CaliCellsView, type NCData } from "./CaliCells";
+import { CaliTerrain, ReadingPanel, ReadingLegend } from "./CaliTerrain";
 
 const UP = "#22c55e", DN = "#ef4444";
 const C: Record<string, string> = {
@@ -48,12 +51,20 @@ export function PriceChart() {
   const mkt = useStore((s) => s.mkt);
   const decisions = useStore((s) => s.decisions);
   const ind = useIndicators();
+  const chartType = useReadings((x) => x.chartType);
+  const rdata = useReadings((x) => x.data);
+  const cali = useRef<ISeriesApi<"Custom", Time, NCData> | null>(null);
+  const nmarks = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
+  const drawCali = useRef<() => void>(() => {});
 
   useEffect(() => {
     const ch = createChart(host.current!, baseOpts() as any);
     const cs = ch.addSeries(CandlestickSeries, { upColor: UP, downColor: DN, borderVisible: false, wickUpColor: UP, wickDownColor: DN,
       priceLineColor: cssVar("--accent"), priceLineStyle: 2 });
     marks.current = createSeriesMarkers(cs, []);
+    const ns = ch.addCustomSeries(new CaliCellsView(), { visible: false, priceLineVisible: true, lastValueVisible: true } as any) as any;
+    cali.current = ns;
+    nmarks.current = createSeriesMarkers(ns, []);
     ch.subscribeCrosshairMove((p) => {
       const b = p?.time ? byTime.current.get(p.time as number) : null;
       setOhlc(b || bars.current[bars.current.length - 1] || null);
@@ -64,6 +75,7 @@ export function PriceChart() {
       setBarSink(null);
       ch.remove();
       chart.current = candles.current = marks.current = null;
+      cali.current = null; nmarks.current = null;
       lines.current = [];
     };
   }, []);
@@ -145,6 +157,7 @@ export function PriceChart() {
     byTime.current = new Map(b.map((x) => [x.time, x]));
     cs.setData(b.map((x) => ({ time: x.time as UTCTimestamp, open: x.open, high: x.high, low: x.low, close: x.close })));
     drawAll();
+    drawCali.current();
     if (reset) ch.timeScale().setVisibleLogicalRange({ from: Math.max(0, b.length - 140), to: b.length + 4 });
     setOhlc(b[b.length - 1]);
 
@@ -159,9 +172,42 @@ export function PriceChart() {
       byTime.current.set(c.time, c);
       candles.current.update({ time: c.time as UTCTimestamp, open: c.open, high: c.high, low: c.low, close: c.close });
       drawLast();
+      drawCali.current();
       setOhlc((o) => (!o || o.time === c.time || o.time === last?.time ? c : o));
     });
   }, [mkt]);
+
+  // CaliCells / CaliAshi: swap the candle series for the model's cell candles, keyed by the bar each reading describes
+  useEffect(() => {
+    const cs = candles.current, ns = cali.current, nm = nmarks.current;
+    if (!cs || !ns || !nm) return;
+    const on = chartType === "calicells" || chartType === "caliashi";
+    cs.applyOptions({ visible: !on });
+    ns.applyOptions({ visible: on, priceFormat: { type: "price", precision: pd, minMove: Math.pow(10, -pd) } } as any);
+    const sameSeries = !!rdata && !!mkt && rdata.symbol === mkt.symbol && Number(rdata.tf) === Number(mkt.tf);
+    drawCali.current = () => {
+      if (!on || !cali.current) return;
+      const byT = new Map<number, Reading>();
+      if (sameSeries) for (const r of rdata!.readings) byT.set(Math.floor(r.t / 1000), r);
+      const n = caliCells(bars.current, byT, Number(mkt?.tf) || 5);
+      const rows = chartType === "caliashi" ? caliAshi(n) : n;
+      cali.current.setData(rows.map((x) => ({ time: x.time as UTCTimestamp, open: x.open, high: x.high, low: x.low, close: x.close,
+        pRev: x.pRev, kind: x.kind, backfill: x.backfill })) as any);
+    };
+    drawCali.current();
+    const mk: SeriesMarker<Time>[] = [];
+    if (on && sameSeries) {
+      for (const m of rdata!.markers) {
+        const t = Math.floor(m.t / 1000);
+        if (!byTime.current.has(t)) continue;
+        const tag = m.ok === null ? "?" : m.ok ? "✓" : "✗";
+        mk.push(m.kind === "top"
+          ? { time: t as UTCTimestamp, position: "aboveBar", shape: "circle", color: "#eceef1", size: 0.6, text: `top${tag}` }
+          : { time: t as UTCTimestamp, position: "belowBar", shape: "circle", color: "#eceef1", size: 0.6, text: `bottom${tag}` });
+      }
+    }
+    nm.setMarkers(mk.sort((a, b) => (a.time as number) - (b.time as number)));
+  }, [chartType, rdata, mkt, pd]);
 
   // model decisions, pinned to the price they were made at (a decision just after a bar close describes that bar)
   useEffect(() => {
@@ -191,8 +237,11 @@ export function PriceChart() {
   const legend = INDICATORS.filter((i) => ind.includes(i.id) && i.group !== "Model" && i.id !== "vol");
   return (
     <div className="pb chart-wrap">
-      <div ref={host} className="chart-host" />
-      {ohlc && (
+      <div ref={host} className="chart-host" style={chartType === "caliterrain" ? { visibility: "hidden" } : undefined} />
+      {chartType === "caliterrain" && <CaliTerrain />}
+      {chartType !== "candles" && <ReadingPanel />}
+      {chartType !== "candles" && <ReadingLegend kind={chartType} />}
+      {ohlc && chartType !== "caliterrain" && (
         <div className="ohlc">
           <div>
             <b>O</b> {fx(ohlc.open, pd)} <b>H</b> {fx(ohlc.high, pd)} <b>L</b> {fx(ohlc.low, pd)} <b>C</b> <span className={ud(chg)}>{fx(ohlc.close, pd)}</span> <b>V</b> {usd(ohlc.volume)}{" "}
