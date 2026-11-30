@@ -210,6 +210,13 @@ class Settings:
     symmetrize: bool = _b("CTB_SYMMETRIZE", True)
     ensemble: list[str] = field(default_factory=lambda: [x.lower() for x in _list("CTB_ENSEMBLE", "")])  # extra models
     ensemble_max_rph: int = _i("CTB_ENSEMBLE_MAX_RPH", 120)  # request budget per extra model
+    # model readings (CaliTerrain / CaliCells / CaliAshi): hypothetical next-bar closes asked inside the decision request.
+    # Only for models with no per-request question cap (Jev); 0 turns the grid off.
+    scenario_levels: int = _i("CTB_SCENARIO_LEVELS", 11)
+    readings_backfill_max_bars: int = _i("CTB_READINGS_BACKFILL_MAX_BARS", 150)
+    # backfill only spends the hourly budget below this share, so live decisions always have room
+    readings_backfill_budget_share: float = _f("CTB_READINGS_BACKFILL_BUDGET_SHARE", 0.5)
+    readings_backfill_min_gap_s: float = _f("CTB_READINGS_BACKFILL_MIN_GAP_S", 2.0)
     # trade only on bars with a market event (decisions are still made and scored on every bar)
     trade_trigger: str = os.environ.get("CTB_TRADE_TRIGGER", "events").strip().lower()  # events | every_bar
     direction_source: str = os.environ.get("CTB_DIRECTION_SOURCE", "model").strip().lower()  # model | flow | agree
